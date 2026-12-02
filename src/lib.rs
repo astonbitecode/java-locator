@@ -100,7 +100,7 @@ At your option, under:
  */
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use errors::{JavaLocatorError, Result};
@@ -258,16 +258,67 @@ pub fn locate_jvm_dyn_library() -> Result<String> {
 pub fn locate_file(file_name: &str) -> Result<String> {
     // Find the JAVA_HOME
     let java_home = locate_java_home()?;
+    locate_file_in(&java_home, file_name)
+}
 
-    let query = format!("{}/**/{}", Pattern::escape(&java_home), file_name);
+fn locate_file_in(java_home: &str, file_name: &str) -> Result<String> {
+    if file_name.ends_with(&['/', '\\'][..]) {
+        return Err(JavaLocatorError::new(format!(
+            "Invalid file name '{file_name}'"
+        )));
+    }
 
-    let path = glob(&query)?.filter_map(|x| x.ok()).next().ok_or_else(|| {
-        JavaLocatorError::new(format!(
-            "Could not find the {file_name} library in any subdirectory of {java_home}",
-        ))
+    let mut file_subpath = PathBuf::new();
+    for component in Path::new(file_name).components() {
+        match component {
+            Component::Normal(part) => file_subpath.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(JavaLocatorError::new(format!(
+                    "Invalid file name '{file_name}'"
+                )));
+            }
+        }
+    }
+    if file_subpath.as_os_str().is_empty() {
+        return Err(JavaLocatorError::new(format!(
+            "Invalid file name '{file_name}'"
+        )));
+    }
+
+    let normalized_home: PathBuf = Path::new(java_home).components().collect();
+    if normalized_home.as_os_str().is_empty() {
+        return Err(JavaLocatorError::new("JAVA_HOME path is empty".into()));
+    }
+    let escaped_home = normalized_home.to_str().ok_or_else(|| {
+        JavaLocatorError::new(format!("Java path {normalized_home:?} is invalid utf8"))
     })?;
 
-    let parent_path = path.parent().unwrap();
+    let query_path = PathBuf::from(Pattern::escape(escaped_home))
+        .join("**")
+        .join(&file_subpath);
+    let query = query_path.to_str().ok_or_else(|| {
+        JavaLocatorError::new(format!("Glob query {query_path:?} is invalid utf8"))
+    })?;
+
+    let path = glob(query)?
+        .filter_map(|x| x.ok())
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            JavaLocatorError::new(format!(
+                "Could not find the {file_name} library in any subdirectory of {java_home}",
+            ))
+        })?;
+
+    let parent_path = match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        None => {
+            return Err(JavaLocatorError::new(format!(
+                "Could not find the {file_name} library in any subdirectory of {java_home}",
+            )))
+        }
+    };
     match parent_path.to_str() {
         Some(parent_path) => Ok(parent_path.to_owned()),
         None => Err(JavaLocatorError::new(format!(
@@ -301,5 +352,52 @@ mod unit_tests {
             .join("include")
             .join("jni.h")
             .exists());
+    }
+
+    #[test]
+    fn locate_file_skips_matching_directories_test() {
+        let base = env::temp_dir().join(format!("java_locator_dir_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let matching_dir = base.join("conf").join("libjvm.dylib");
+        let real_lib_dir = base.join("lib").join("server");
+        std::fs::create_dir_all(&matching_dir).unwrap();
+        std::fs::create_dir_all(&real_lib_dir).unwrap();
+
+        let base_str = base.to_str().unwrap();
+        assert!(locate_file_in(base_str, "libjvm.*").is_err());
+
+        std::fs::write(real_lib_dir.join("libjvm.dylib"), b"stub").unwrap();
+        assert_eq!(
+            locate_file_in(base_str, "libjvm.*").unwrap(),
+            real_lib_dir.to_str().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn locate_file_rejects_invalid_names_and_handles_trailing_sep_test() {
+        let outer = env::temp_dir().join(format!("java_locator_edge_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outer);
+        let home = outer.join("[jdk-home]");
+        let bin_server = home.join("bin").join("server");
+        std::fs::create_dir_all(&bin_server).unwrap();
+        std::fs::write(outer.join("outside.dll"), b"stub").unwrap();
+        std::fs::write(bin_server.join("jvm.dll"), b"stub").unwrap();
+
+        let home_with_sep = format!("{}{}", home.to_str().unwrap(), std::path::MAIN_SEPARATOR);
+        for bad in ["", ".", "..", "../outside.dll", "/jvm.dll", "jvm.dll/"] {
+            assert!(
+                locate_file_in(&home_with_sep, bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        assert!(locate_file_in(root, "").is_err());
+
+        assert_eq!(
+            locate_file_in(&home_with_sep, "jvm.dll").unwrap(),
+            bin_server.to_str().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&outer);
     }
 }
